@@ -1,0 +1,21 @@
+# never commit voice data, models, keys or outputs
+config.env
+.env
+*.wav
+*.mp3
+*.m4a
+*.flac
+*.safetensors
+*.pth
+*.index
+*.ipynb
+*.tar.gz
+*.tgz
+data/
+models/
+runs/
+kaggle_out/
+out/
+ref/
+__pycache__/
+.relay_token

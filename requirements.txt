@@ -1,0 +1,14 @@
+# The "qwen venv": Python 3.12. Versions that this repo was built and tested with (Linux, CUDA 12.6, GTX 1060 6 GB).
+# Install torch first from the PyTorch index that matches your CUDA, e.g.:
+#   pip install torch==2.11.0 --index-url https://download.pytorch.org/whl/cu126
+torch==2.11.0
+transformers==4.57.3
+qwen-tts==0.1.1
+peft==0.22.0
+safetensors
+soundfile
+librosa
+numpy
+huggingface_hub
+# dataset step only (can live in another venv):
+faster-whisper
