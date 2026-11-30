@@ -90,8 +90,10 @@ The fix was **pinning**. Every chunk is generated in voice-clone mode against on
 unpinned versions and picked pinned. Voice clone is a Base-model feature, so the merged weights need a folder
 with the Base `config.json` (symlinks plus one copied file).
 
-Later I generated 5 pin candidates with different energy (storytelling, hype, calm) and picked the
-"ranking" one (pin 2) as the default for every channel.
+Later I generated 5 pin candidates with different energy (storytelling, hype, calm) and picked two:
+a storytelling pin for the folk tale and explainer channels, and a "ranking" pin with more energy for the
+daily Shorts. Each pipeline passes its own pin (`qwen_engine.read(..., pin=...)`), so one fine-tuned model
+covers both styles.
 
 ## Words it gets wrong
 
