@@ -3,19 +3,21 @@
     import sys; sys.path.insert(0, "/path/to/qwen3-tts-voice/inference")
     import qwen_engine
     got = qwen_engine.read([{"id": "ch01", "text": "..."}], work_dir)      # {id: wav Path, or None = use your fallback}
-    ok  = qwen_engine.read_file("One line of text.", "out.wav", work_dir)  # one text -> out.wav (+ RVC), True/False
+    ok  = qwen_engine.read_file("One line of text.", "out.wav", work_dir)  # one text -> out.wav (+ optional RVC)
 
 It runs qwen_vo.py in the qwen venv as a subprocess (so your pipeline's own Python needs none of torch/qwen-tts),
-streams its progress, enforces an optional time budget, and parses report.json. A take that did not pass every
-check comes back as None: keep your old TTS as the fallback for exactly those items.
+streams its progress, enforces an optional time budget, and parses report.json. Pass `pin="ranking"` (or another
+named pin in QWEN_REF_DIR / beside QWEN_REF) to switch delivery style without changing the model, and pass
+`accept_flawed=True` to keep Qwen's best take instead of falling back to another TTS.
 
 Config (env, see config.example.env):
   QWEN_PY          python of the qwen venv                       (required)
   QWEN_MODEL       merged weights with the Base config           (required)
-  QWEN_REF         pinned reference clip                          (required)
-  QWEN_REF_TEXT    its transcript (.txt)                          (required)
+  QWEN_REF         default pinned reference clip                 (required)
+  QWEN_REF_TEXT    its transcript (.txt)                         (required)
+  QWEN_REF_DIR     optional folder for named pins (<pin>_pin.wav/.txt; defaults to QWEN_REF's parent dir)
   VOICE_ENGINE     "qwenft" (default) or anything else = off -> enabled() is False
-  RVC_*            see rvc/rvc_convert.py (only used by read_file / rvc())
+  RVC_*            see rvc/rvc_convert.py (only used by read_file / rvc(); set RVC=0 for raw mastered Qwen)
 """
 import json
 import os
@@ -46,15 +48,24 @@ def _whisper_up():
         subprocess.run(["sudo", "-n", "systemctl", "start", svc], check=False)
 
 
-def read(items, work, timeout=None, label="qwen"):
-    """items: [{"id": str, "text": str}]. Returns {id: wav Path or None}."""
+def _resolve_pin(pin):
+    if not pin:
+        return _env("QWEN_REF"), _env("QWEN_REF_TEXT")
+    ref_dir = Path(os.environ.get("QWEN_REF_DIR") or Path(_env("QWEN_REF")).parent)
+    return str(ref_dir / f"{pin}_pin.wav"), str(ref_dir / f"{pin}_pin.txt")
+
+
+def read(items, work, timeout=None, label="qwen", pin=None, accept_flawed=False):
+    """items: [{"id": str, "text": str, "must"?: dict}]. Returns {id: wav Path or None}.
+    accept_flawed=True returns Qwen's best take even if a chunk stayed flagged after all rounds."""
     work = Path(work); work.mkdir(parents=True, exist_ok=True)
     (work / "in.json").write_text(json.dumps(items, indent=1))
     (work / "report.json").unlink(missing_ok=True)
     for it in items:
         (work / f"{it['id']}.wav").unlink(missing_ok=True)
+    ref_wav, ref_txt = _resolve_pin(pin)
     cmd = [_env("QWEN_PY"), str(HERE / "qwen_vo.py"), str(work / "in.json"), str(work), "--resume",
-           "--model", _env("QWEN_MODEL"), "--ref", _env("QWEN_REF"), "--ref-text", _env("QWEN_REF_TEXT")]
+           "--model", _env("QWEN_MODEL"), "--ref", ref_wav, "--ref-text", ref_txt]
     print(f"  [{label}] Qwen voice: {len(items)} item(s), {sum(len(i['text'].split()) for i in items)} words", flush=True)
     p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True)
     fired = threading.Event()
@@ -86,7 +97,11 @@ def read(items, work, timeout=None, label="qwen"):
     for it in items:
         rows = [r for r in rep if r["id"] == it["id"]]
         wav = work / f"{it['id']}.wav"
-        res[it["id"]] = wav if rows and all(r["ok"] for r in rows) and wav.exists() else None
+        clean = rows and all(r["ok"] for r in rows)
+        res[it["id"]] = wav if wav.exists() and (clean or accept_flawed) else None
+        if wav.exists() and not clean and accept_flawed:
+            print(f"  [{label}] {it['id']}: keeping best Qwen take ({sum(not r['ok'] for r in rows)} flagged chunk(s))",
+                  flush=True)
     return res
 
 
@@ -99,10 +114,11 @@ def rvc(wav):
         rvc_convert.convert(wav)
 
 
-def read_file(text, out_wav, work, label="qwen", timeout=1800, apply_rvc=True):
-    """One text -> out_wav (Qwen + RVC). True on a clean take, False -> use your fallback TTS."""
+def read_file(text, out_wav, work, label="qwen", timeout=1800, apply_rvc=True, pin=None, accept_flawed=False):
+    """One text -> out_wav (Qwen + optional RVC). True on a clean take, False -> use your fallback TTS."""
     import shutil
-    got = read([{"id": "vo", "text": text}], work, timeout=timeout, label=label).get("vo")
+    got = read([{"id": "vo", "text": text}], work, timeout=timeout, label=label, pin=pin,
+               accept_flawed=accept_flawed).get("vo")
     if not got:
         return False
     out_wav = Path(out_wav)

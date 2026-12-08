@@ -130,6 +130,33 @@ Problems found here:
   cleanly. One environment variable switches everything back.
 - A time budget plus `--resume` means a timeout never throws away finished chunks.
 
+## Production hardening (after weeks of live runs)
+
+Running Qwen3-TTS daily across long-form chapters and Shorts surfaced a second layer of subtle audio edge cases that
+only show up when you listen closely to hundreds of chunks:
+
+1. **Mid-word cut-offs that still pass length check.** A scan of 561 takes found ~6-18% had audible energy running
+   straight into EOF even though total duration looked fine. Adding `clipped()` (final 20 ms > `-45 dBFS` → re-read)
+   and `release()` (50 ms cosine fade + `0.16 s` silence when sound still touches the final 40 ms) eliminated hard cuts.
+2. **Voice drift across seeds.** Higher sampling temperatures (`0.82`) gave slightly more expressiveness but occasionally
+   drifted into a deeper, slightly different voice on a single sentence. Tightening defaults to `temperature=0.72`,
+   `top_p=0.88`, `subtalker_temperature=0.70`, `repetition_penalty=1.05` locked timbre across seeds while keeping natural
+   inflection.
+3. **Chunk-to-chunk volume & broadcast polish.** Even with one pin, individual chunks can vary by a few dB. Normalizing
+   each chunk's active-speech RMS to `-20 dBFS` before stitching (with tighter `0.18 s` sentence gaps), followed by an
+   SM7B-style vocal chain (`afftdn`, `highpass=80`, subtle warmth/presence/de-ess EQ, light `1.8:1` compression) and
+   **linear** `ebur128` LUFS gain to `-16 LUFS` + true-peak limiter (`alimiter=0.84`), made raw fine-tuned Qwen clean
+   enough to ship without RVC on most channels. Replacing 1-pass `loudnorm` with linear gain also stopped AGC from
+   pumping quiet trailing breaths or codec pops.
+4. **Stop-consonant closures vs. trailing clicks.** An initial de-clicker with a 10 ms silence threshold mistook the
+   natural closure before `/b/` in *"Calabar"* for a click and chopped off `"-bar"`, and `word_check()` waved it through
+   because capitalized proper nouns were skipped (`"Calabar"` → `"Canada"`). Requiring `>= 80 ms` of dead silence
+   (`<= -55 dBFS`) before a `<= 20 ms` pop (`< -30 dBFS`), never skipping dropped proper nouns, and enforcing `>= 0.65`
+   similarity on final proper nouns fixed both permanently.
+5. **Numbers, units, and Qwen-only pipelines.** Expanding `n2w()` to trillions + decimals + unit symbols (`km`, `km²`,
+   `km/s`, `°C`, `GB`, `%`) stopped clean science/explainer lines from failing Whisper verification. `qwen_engine.read()`
+   also gained named `pin=` support and `accept_flawed=True` so Qwen-only channels never fall back to non-commercial TTS.
+
 ## Licences
 
 | Part | Licence |

@@ -62,8 +62,42 @@ Every one of these happened during this project. Each entry says what you see, w
 
 **The same word fails every re-read**
 - Cause: a pronunciation problem, not bad luck.
-- Fix: respell the word in the spoken text only. Some words ("tortoise" in pinned mode) don't respond to
+- Fix: respell the word in the spoken text only, and pass `"must": {"spoken": ["accepted_form"]}` in `in.json` if
+  you want Whisper to verify the respelled word strictly. Some words ("tortoise" in pinned mode) don't respond to
   respelling; best-of-3 re-reads cover them.
+
+**Chunks end mid-word even when length check passes**
+- Cause: Qwen occasionally stops while the last word is still ringing (e.g. a 12-word line ending at 4.1 s still fits
+  the length window).
+- Fix: `clipped()` checks whether the final 20 ms is still above `-45 dBFS` and triggers a re-read; `release()` fades
+  any remaining tail (`50 ms` cosine fade + `0.16 s` silence) so no chunk stops dead.
+
+**Occasional line sounds like a deeper / slightly different voice**
+- Cause: high sampling randomness (`temperature >= 0.82`) can drift speaker timbre on unlucky seeds.
+- Fix: speaker-locked sampling defaults (`QWEN_TEMP=0.72`, `QWEN_TOP_P=0.88`, `QWEN_SUB_TEMP=0.70`, `QWEN_REP_PEN=1.05`).
+
+**Trailing mouth-click / codec pop gets loud after loudness normalization**
+- Cause: ffmpeg's 1-pass `loudnorm` uses dynamic AGC that pumps up quiet trailing breaths or codec pops at the end of
+  a clip, and `silenceremove` inside mastering stacks with downstream silence gates to clip soft word tails.
+- Fix: `master_voice()` measures integrated loudness with `ebur128`, applies a fixed LINEAR `volume` gain to `-16 LUFS`
+  plus `alimiter=limit=0.84:level=disabled`, and never runs `silenceremove`.
+
+**De-clicker chops off final syllables (e.g. "Calabar" → "Ca-") or final `-s`/`-z` consonants**
+- Cause: a loose silence threshold (10–30 ms gap) mistakes normal stop-consonant closures before `/b, p, t, d, k, g/`
+  and soft declarative endings for trailing clicks.
+- Fix: `declick_tail()` requires at least `80 ms` of dead silence (`<= -55 dBFS`) before a `<= 20 ms` burst below
+  `-30 dBFS`, and `release()` runs once at chunk save time (not twice during stitch).
+
+**A cut-off or dropped proper noun silently passes `word_check()`**
+- Cause: skipping all capitalized words (`name_set`) waves through dropped names or truncated final words (e.g.
+  `"Calabar"` cut to `"Ca-"` and transcribed by Whisper as `"Canada"`).
+- Fix: `word_check()` never skips deletions (`op == "delete"`), and replaced proper nouns still require `>= 0.55`
+  similarity (`>= 0.65` on the final word of a chunk).
+
+**Units and large numbers ("300,000 km", "km²", "4.2bn") fail `word_check()` on clean audio**
+- Cause: Whisper transcribes spoken `"three hundred thousand kilometres"` as `"300,000 km"` or `"4.2 billion"` as `"4.2bn"`.
+- Fix: `words()` expands thousands/millions/billions/trillions, decimals (`0.69` → `zero point six nine`), and common
+  unit abbreviations (`km`, `km²`, `mi²`, `km/s`, `km/h`, `mph`, `kg`, `GB`, `TB`, `°C`, `°F`, `%`) before diffing.
 
 ## Shared GPU and server
 

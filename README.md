@@ -30,10 +30,11 @@ on top. Every step has a check, so a person or an AI agent can follow it and kno
 | 🎙️ | **Dataset builder** | cuts your recordings into clean, transcribed 2-14 s clips |
 | 🧪 | **Fixed LoRA trainer** | Qwen's fine-tune script without the double-shift bug, fits a free Kaggle T4 |
 | 🔗 | **Merge** | folds the adapter into a full model with your voice as a speaker |
-| ✂️ | **No cut-offs** | reads in chunks, checks every chunk's length and words, re-reads mistakes |
-| 📌 | **Pinned voice** | every chunk matches one reference clip, so a chapter sounds like one recording |
-| 🎛️ | **RVC pass** | Applio RVC on top for timbre; in blind tests it won every time |
-| 🧩 | **Pipeline engine** | one call for your pipeline, with a time budget, resume and fallback |
+| ✂️ | **No cut-offs** | reads in chunks, catches mid-word endings + tail clicks, checks length and words (including proper nouns & units) |
+| 📌 | **Pinned voice** | every chunk matches one reference clip with speaker-locked sampling (`0.72 / 0.88 / 0.70`), so timbre never drifts |
+| 🎚️ | **Broadcast mastering** | per-chunk active-speech RMS leveling + warm SM7B vocal EQ + linear `-16 LUFS` gain and true-peak limiter |
+| 🎛️ | **Optional RVC pass** | Applio RVC on top when you want extra timbre match, or `RVC=0` for raw mastered Qwen |
+| 🧩 | **Pipeline engine** | one call for your pipeline, with named pins, time budget, resume, `accept_flawed`, and fallback |
 
 <p><img src=".github/assets/section-setup.png" alt="03 Setup" width="100%"></p>
 
@@ -62,9 +63,11 @@ AI agents: read [AGENTS.md](AGENTS.md) first.
 ```
 recordings ─► make_dataset ─► prep_codes ─► train_lora (Kaggle) ─► merge_lora ─► model + "myvoice" speaker
                                                                                    │
-text ─► chunks (≤30 words) ─► voice clone vs pinned clip ─► length check ─► Whisper word check ─► re-read bad chunks
+text ─► chunks (≤30 words) ─► pinned voice clone (0.72/0.88/0.70) ─► length + mid-word clip check ─► tail release
                                                                                    │
-                                                              join with 0.3 s gaps ─► RVC ─► final wav
+         Whisper word check (units, proper nouns, must-forms) ─► re-read bad chunks ─► per-chunk RMS leveling
+                                                                                   │
+                    join with 0.18 s gaps ─► SM7B EQ + linear -16 LUFS master ─► optional RVC ─► final wav
 ```
 
 - **The fine-tune** gives the accent and rhythm. **RVC** gives the timbre. Each alone wasn't enough.
