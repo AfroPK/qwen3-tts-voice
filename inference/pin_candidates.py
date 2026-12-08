@@ -1,13 +1,13 @@
-"""Step 8: make candidate clips for the pinned reference.
+"""Step 7: make candidate clips for the pinned reference.
 
-    python pin_candidates.py --model models/myvoice-ep12 --speaker myvoice --out pins/ [--texts my_lines.txt] [--rvc]
+    python pin_candidates.py --model models/myvoice-ep12 --speaker myvoice --out pins/ [--texts my_lines.txt]
 
 Reads each line of --texts (default: 5 built-in lines of ~10 s) in the fine-tuned voice WITHOUT a pin
 (custom_voice mode, merged folder with the custom_voice config), so every candidate is a different "take" of the
 voice: different energy, room and pace. Listen, pick the one that sounds most like you, then copy
-pins/pin_N.wav and pins/pin_N.txt to ref/pin.wav and ref/pin.txt. Every later chunk is read to match it, so pick
-the energy you want for the whole channel (a storytelling pin and a hype pin give very different reads).
---rvc also writes pins/pin_N_rvc.wav (needs the RVC env, see config.example.env) - judge both, pin the raw one.
+pins/pin_N.wav and pins/pin_N.txt to ref/pin.wav and ref/pin.txt (or ref/<name>_pin.wav/.txt for named pins).
+Every later chunk is read to match it, so pick the energy you want for the whole channel (a storytelling pin and a
+high-energy Shorts pin give very different reads from the same model).
 """
 import argparse
 import json
@@ -36,7 +36,6 @@ ap.add_argument("--out", default="pins")
 ap.add_argument("--texts", help="text file, one line per candidate (aim for 25-30 words = ~10 s)")
 ap.add_argument("--language", default="English")
 ap.add_argument("--seed", type=int, default=100)
-ap.add_argument("--rvc", action="store_true")
 a = ap.parse_args()
 
 texts = [t.strip() for t in open(a.texts, encoding="utf-8")] if a.texts else DEFAULT
@@ -55,13 +54,4 @@ for i, t in enumerate(texts, 1):
     meta.append({"n": i, "secs": round(len(w) / sr, 1), "text": t})
     print(f"pin_{i}: {len(w) / sr:.1f}s  {t}")
 json.dump(meta, open(out / "candidates.json", "w"), indent=1)
-if a.rvc:
-    del m; torch.cuda.empty_cache()
-    sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "rvc"))
-    import shutil
-    import rvc_convert
-    for i in range(1, len(texts) + 1):
-        dst = out / f"pin_{i}_rvc.wav"
-        shutil.copyfile(out / f"pin_{i}.wav", dst)
-        rvc_convert.convert(dst)
 print("listen to", out, "- then copy the winner to ref/pin.wav + ref/pin.txt")

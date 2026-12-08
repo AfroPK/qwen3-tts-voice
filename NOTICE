@@ -5,5 +5,5 @@ training/dataset.py is from the Qwen3-TTS fine-tuning code by the Alibaba Qwen t
 (https://github.com/QwenLM/Qwen3-TTS), Apache-2.0, unchanged. The training recipe started from the
 JarodMica/Qwen3-TTS fork; train_lora.py replaces its full fine-tune with LoRA and fixes its loss.
 
-Models used (not included here): Qwen/Qwen3-TTS-12Hz-1.7B-Base (Apache-2.0), Applio / RVC (MIT),
+Models used (not included here): Qwen/Qwen3-TTS-12Hz-1.7B-Base (Apache-2.0),
 faster-whisper large-v3-turbo (MIT).

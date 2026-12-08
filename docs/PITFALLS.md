@@ -49,7 +49,7 @@ Every one of these happened during this project. Each entry says what you see, w
 
 **`tts_model_type` error or a refusal in voice-clone mode**
 - Cause: the merged folder has the custom_voice config.
-- Fix: make the Base-config folder (tutorial step 8b) and point `QWEN_MODEL` at it.
+- Fix: make the Base-config folder (tutorial step 7b) and point `QWEN_MODEL` at it.
 
 **Pinned read changes words near the start of every chunk**
 - Cause: `pin.txt` doesn't match what `pin.wav` actually says.
@@ -110,8 +110,8 @@ Every one of these happened during this project. Each entry says what you see, w
 - Fix: wait for VRAM only before the first load. Load once and keep the model.
 
 **Whisper returns 500 errors**
-- Cause: RVC or another job was using the GPU at the same time.
-- Fix: one GPU job at a time (`QWEN_VOICE_LOCK`). RVC falls back to CPU when less than 1.8 GB is free.
+- Cause: another GPU job was using the card at the same time.
+- Fix: one GPU job at a time (`QWEN_VOICE_LOCK`), and wait for VRAM (`wait_vram`) before loading.
 
 **Whisper left stopped after a crash**
 - Cause: the reader stops Whisper while generating.
@@ -120,13 +120,3 @@ Every one of these happened during this project. Each entry says what you see, w
 **Your ssh session dies when you stop a job**
 - Cause: `pkill -f` or `pgrep -f` over ssh matches the ssh command line itself.
 - Fix: find PIDs in a script file on the server and kill by PID.
-
-## RVC (Applio)
-
-**No per-epoch small models**
-- Cause: Applio's `--save-every-weights` flag turns the feature off when passed (it is a toggle that is on by default).
-- Fix: `train_rvc.sh` doesn't pass it, and `extract_epoch.py` can export any saved checkpoint.
-
-**Slurred words**
-- Cause: index rate 0.75.
-- Fix: 0.5, with protect 0.33 and rmvpe.

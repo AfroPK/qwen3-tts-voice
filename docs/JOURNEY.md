@@ -1,19 +1,19 @@
 # How it got here
 
-This is the full story of the setup: what I tried, what broke, and the numbers. [TUTORIAL.md](TUTORIAL.md)
-is the short path through it.
+This is the full story of the setup: what I tried, what broke, why I retired RVC, and the numbers.
+[TUTORIAL.md](TUTORIAL.md) is the short path through it.
 
 ## Where I started
 
-I narrate three YouTube channels (folk tales, explainers, a science channel) plus a daily ranking Short, all
-generated on a home server with a GTX 1060 6 GB. The voice was OmniVoice zero-shot cloning plus an RVC model
-of my voice. It sounded close, but it had two problems:
+I narrate five automated YouTube channels (folk tales, explainers, a science channel, and daily Shorts), all
+generated on a home server with a GTX 1060 6 GB. Originally the voice was OmniVoice zero-shot cloning plus an RVC
+model of my voice. It sounded close, but it had two problems:
 
 - **The weights are CC-BY-NC.** That is a bad fit for channels that might earn money.
 - **The accent and rhythm were not mine.** RVC fixed the timbre but not the way I speak.
 
-Qwen3-TTS (Apache-2.0) ships a fine-tuning script. So the plan was to fine-tune it on my own recordings and
-keep RVC on top.
+Qwen3-TTS (Apache-2.0) ships a fine-tuning script. So the plan was to fine-tune it on my own recordings — first with
+RVC on top, and eventually as pure mastered Qwen3-TTS once pinning and broadcast EQ closed the timbre gap.
 
 ## Blind A/B rounds
 
@@ -25,7 +25,8 @@ file, and asked "which sounds most like me?" with no names attached.
 | 4 | OmniVoice vs other zero-shot engines | OmniVoice kept |
 | 6 | OmniVoice vs Qwen3-TTS zero-shot clone | OmniVoice picked for all 3 lines, so zero-shot Qwen was not enough |
 | 7-8 | first fine-tune checkpoints | getting closer, but accent still drifted |
-| 9 | ep3/6/9/12/15, raw and + RVC, OmniVoice hidden as a control | **every RVC version beat every raw one**, and **ep12 + RVC** was closest to me |
+| 9 | ep3/6/9/12/15, raw and + RVC, OmniVoice hidden as a control | **ep12** won on accent and pacing; unpinned raw Qwen still jumped rooms, so RVC initially hid that |
+| 10+ | pinned ep12 (raw + broadcast mastering) vs ep12 + RVC | **pinned + mastered Qwen won**: clearer consonants, zero RVC slurring, faster, and less VRAM — **RVC retired across all channels** |
 
 ## Data
 
@@ -68,39 +69,40 @@ sometimes.
 
 The fixes, in order:
 
-1. **Chunking.** Read at most 30 words at a time, cut at sentence ends, and join with 0.3 s pauses. Cut-offs
-   mostly stopped.
+1. **Chunking.** Read at most 30 words at a time, cut at sentence ends, and join with short pauses (`0.18 s`).
+   Cut-offs mostly stopped.
 2. **Length check.** Compare each chunk's length to an expectation and re-read it with a new seed if it is
-   too short or too long. The first estimate (words at 165 wpm) was wrong for short lines: "Follow
-   Meemclopedia..." was flagged 5 out of 5 times (3.8 s against 1.8 s expected). The estimate now also counts
-   letters (14 per second), adds 1.2 s of slack, and keeps the closest take if no take passes.
+   too short or too long. The first estimate (words at 165 wpm) was wrong for short lines, so the estimate now
+   also counts letters (14 per second), adds 1.2 s of slack, and keeps the closest take if no take passes.
 3. **Word check.** Whisper transcribes every chunk. Missing or wrong words trigger re-reads, up to 3 takes per
-   round for 3 rounds. Names, digits and near-spellings don't count as errors.
+   round for 3 rounds.
 
 Result: **0 cut-offs in 144+ chunk reads**, then 9 chapters (72 chunks) with 0 chunks still flagged.
 
-## "Different rooms" and the pin
+## "Different rooms", pinning, and dropping RVC
 
 With chunking, each chunk is a separate generation. In custom-voice mode, each one picks up its own "room"
 from the training data: the mic, the reverb, the level. Joined together, the chapter sounded like it was
-recorded in different rooms. RVC hid some of it, not all.
+recorded in different rooms — which is why RVC initially seemed necessary.
 
-The fix was **pinning**. Every chunk is generated in voice-clone mode against one fixed 8-10 s clip of the
-*fine-tuned* voice (not a real recording). All chunks now match that clip. I listened to the pinned and
-unpinned versions and picked pinned. Voice clone is a Base-model feature, so the merged weights need a folder
-with the Base `config.json` (symlinks plus one copied file).
+The real fix was **pinning**. Every chunk is generated in voice-clone mode against one fixed 8-10 s clip of the
+*fine-tuned* voice (not a real recording). All chunks now match that clip. Voice clone is a Base-model feature,
+so the merged weights need a folder with the Base `config.json` (symlinks plus one copied file).
 
-Later I generated 5 pin candidates with different energy (storytelling, hype, calm) and picked two:
-a storytelling pin for the folk tale and explainer channels, and a "ranking" pin with more energy for the
-daily Shorts. Each pipeline passes its own pin (`qwen_engine.read(..., pin=...)`), so one fine-tuned model
-covers both styles.
+Once every chunk was pinned, speaker-locked, RMS-leveled, and run through a warm SM7B broadcast EQ chain, raw
+fine-tuned Qwen sounded cleaner and more natural than Qwen + RVC (no RVC slurring, no extra GPU pass, no
+10-hour Applio training step). I turned RVC off across every channel and removed it from the stack.
+
+I also generated 5 pin candidates with different energy (storytelling, hype, calm) and picked named pins:
+a storytelling pin for long-form channels and a "ranking" pin with more energy for daily Shorts. Each pipeline
+passes its own pin (`qwen_engine.read(..., pin=...)`), so one fine-tuned model covers every style.
 
 ## Words it gets wrong
 
 - "tortoise" came out as something Whisper heard as "daughters" about half the time in pinned mode.
   Respelling it (tor-tus, tortiss, tor-toyz) didn't help: 3 out of 6 good for each. Best-of-3 re-reads handle it.
-- Made-up words need a spoken spelling: the channel name "Memeclopedia" is sent to the voice as
-  "Meemclopedia". Titles and captions keep the real spelling.
+- Made-up words need a spoken spelling plus `"must"` verification: e.g. `"Meem-clo-peedia"` sent to the voice
+  while titles and captions keep the real spelling.
 
 ## Sharing one 6 GB GPU
 
@@ -113,22 +115,6 @@ Problems found here:
 - **What works:** load once and keep the model on the GPU (~3.7 GB idle). Stop Whisper while generating and
   start it for the checks (~1.1 GB, it fits next to the idle model). Call `torch.cuda.empty_cache()` before the
   checks. Use a file lock so only one reader runs at a time.
-
-## Speed and production
-
-- ~2.2 s of compute per second of audio on a GTX 1060, about 160 words per minute of speech.
-- Integration timings, including checks and re-reads:
-
-  | Job | Time |
-  |---|---|
-  | folk tale chapter 6 | 418 s |
-  | explainer chapter 1 | 367 s |
-  | promo Short | 31 s |
-  | Deep Field, 3 lines | 78 s |
-
-- Every pipeline tries Qwen first, then RVC. The old OmniVoice path runs only for items Qwen could not read
-  cleanly. One environment variable switches everything back.
-- A time budget plus `--resume` means a timeout never throws away finished chunks.
 
 ## Production hardening (after weeks of live runs)
 
@@ -145,9 +131,8 @@ only show up when you listen closely to hundreds of chunks:
 3. **Chunk-to-chunk volume & broadcast polish.** Even with one pin, individual chunks can vary by a few dB. Normalizing
    each chunk's active-speech RMS to `-20 dBFS` before stitching (with tighter `0.18 s` sentence gaps), followed by an
    SM7B-style vocal chain (`afftdn`, `highpass=80`, subtle warmth/presence/de-ess EQ, light `1.8:1` compression) and
-   **linear** `ebur128` LUFS gain to `-16 LUFS` + true-peak limiter (`alimiter=0.84`), made raw fine-tuned Qwen clean
-   enough to ship without RVC on most channels. Replacing 1-pass `loudnorm` with linear gain also stopped AGC from
-   pumping quiet trailing breaths or codec pops.
+   **linear** `ebur128` LUFS gain to `-16 LUFS` + true-peak limiter (`alimiter=0.84`), replaced RVC completely. Replacing
+   1-pass `loudnorm` with linear gain also stopped AGC from pumping quiet trailing breaths or codec pops.
 4. **Stop-consonant closures vs. trailing clicks.** An initial de-clicker with a 10 ms silence threshold mistook the
    natural closure before `/b/` in *"Calabar"* for a click and chopped off `"-bar"`, and `word_check()` waved it through
    because capitalized proper nouns were skipped (`"Calabar"` → `"Canada"`). Requiring `>= 80 ms` of dead silence
@@ -155,7 +140,21 @@ only show up when you listen closely to hundreds of chunks:
    similarity on final proper nouns fixed both permanently.
 5. **Numbers, units, and Qwen-only pipelines.** Expanding `n2w()` to trillions + decimals + unit symbols (`km`, `km²`,
    `km/s`, `°C`, `GB`, `%`) stopped clean science/explainer lines from failing Whisper verification. `qwen_engine.read()`
-   also gained named `pin=` support and `accept_flawed=True` so Qwen-only channels never fall back to non-commercial TTS.
+   gained named `pin=` support and `accept_flawed=True` so every channel runs pure Qwen3-TTS with no fallback TTS.
+
+## Speed and production
+
+- ~2.2 s of compute per second of audio on a GTX 1060, about 160 words per minute of speech.
+- Integration timings, including checks and re-reads:
+
+  | Job | Time |
+  |---|---|
+  | folk tale chapter 6 | 418 s |
+  | explainer chapter 1 | 367 s |
+  | promo Short | 31 s |
+  | science Short, 3 lines | 78 s |
+
+- A time budget plus `--resume` means a timeout never throws away finished chunks.
 
 ## Licences
 
@@ -163,7 +162,8 @@ only show up when you listen closely to hundreds of chunks:
 |---|---|
 | Qwen3-TTS code and weights | Apache-2.0 |
 | This repo | Apache-2.0 |
-| Applio / RVC | MIT |
-| OmniVoice | CC-BY-NC (only my old fallback; none of it is in this repo) |
+| faster-whisper | MIT |
+
+*(Applio / RVC and OmniVoice were part of early experiments and have both been retired; neither is used here.)*
 
 Your voice data and models are yours: keep them out of git (`.gitignore` already does).

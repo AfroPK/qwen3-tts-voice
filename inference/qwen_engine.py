@@ -1,14 +1,14 @@
-"""Step 10: call the reader from any pipeline, without its dependencies.
+"""Step 9: call the reader from any pipeline, without its dependencies.
 
     import sys; sys.path.insert(0, "/path/to/qwen3-tts-voice/inference")
     import qwen_engine
-    got = qwen_engine.read([{"id": "ch01", "text": "..."}], work_dir)      # {id: wav Path, or None = use your fallback}
-    ok  = qwen_engine.read_file("One line of text.", "out.wav", work_dir)  # one text -> out.wav (+ optional RVC)
+    got = qwen_engine.read([{"id": "ch01", "text": "..."}], work_dir)       # {id: wav Path or None}
+    ok  = qwen_engine.read_file("One line of text.", "out.wav", work_dir)   # one text -> mastered out.wav
 
 It runs qwen_vo.py in the qwen venv as a subprocess (so your pipeline's own Python needs none of torch/qwen-tts),
 streams its progress, enforces an optional time budget, and parses report.json. Pass `pin="ranking"` (or another
 named pin in QWEN_REF_DIR / beside QWEN_REF) to switch delivery style without changing the model, and pass
-`accept_flawed=True` to keep Qwen's best take instead of falling back to another TTS.
+`accept_flawed=True` to keep Qwen's best take instead of dropping an item when Whisper flags a stubborn word.
 
 Config (env, see config.example.env):
   QWEN_PY          python of the qwen venv                       (required)
@@ -17,7 +17,6 @@ Config (env, see config.example.env):
   QWEN_REF_TEXT    its transcript (.txt)                         (required)
   QWEN_REF_DIR     optional folder for named pins (<pin>_pin.wav/.txt; defaults to QWEN_REF's parent dir)
   VOICE_ENGINE     "qwenft" (default) or anything else = off -> enabled() is False
-  RVC_*            see rvc/rvc_convert.py (only used by read_file / rvc(); set RVC=0 for raw mastered Qwen)
 """
 import json
 import os
@@ -105,17 +104,8 @@ def read(items, work, timeout=None, label="qwen", pin=None, accept_flawed=False)
     return res
 
 
-def rvc(wav):
-    """RVC pass in place (rvc/rvc_convert.py)."""
-    import sys
-    sys.path.insert(0, str(HERE.parent / "rvc"))
-    import rvc_convert
-    if rvc_convert.enabled():
-        rvc_convert.convert(wav)
-
-
-def read_file(text, out_wav, work, label="qwen", timeout=1800, apply_rvc=True, pin=None, accept_flawed=False):
-    """One text -> out_wav (Qwen + optional RVC). True on a clean take, False -> use your fallback TTS."""
+def read_file(text, out_wav, work, label="qwen", timeout=1800, pin=None, accept_flawed=False):
+    """One text -> mastered out_wav. True on a usable take, False on failure."""
     import shutil
     got = read([{"id": "vo", "text": text}], work, timeout=timeout, label=label, pin=pin,
                accept_flawed=accept_flawed).get("vo")
@@ -124,7 +114,5 @@ def read_file(text, out_wav, work, label="qwen", timeout=1800, apply_rvc=True, p
     out_wav = Path(out_wav)
     tmp = out_wav.with_name(out_wav.stem + ".qwen.wav")
     shutil.copyfile(got, tmp)
-    if apply_rvc:
-        rvc(tmp)
     tmp.replace(out_wav)
     return out_wav.stat().st_size > 2000
