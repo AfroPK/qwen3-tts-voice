@@ -1,123 +1,231 @@
-"""Step 5: LoRA single-speaker fine-tune of Qwen3-TTS-12Hz-1.7B-Base.
-Same targets as the official finetuning/sft_12hz.py (talker codec-0 + sub-talker codes 1-15), but the base is frozen
-and only LoRA adapters on the talker's attention + MLP train, so it fits one 16 GB T4 in fp32. The loss is computed
-here (see the NOTE below: the official script trains the model to predict 2 steps ahead). Saves fp16 adapters +
-the fixed speaker embedding every --save_every epochs; --upload PUTs them to the relay (Kaggle option B)."""
-import argparse, json, math, os, sys, time
+"""Step 5: Emotion-Preserving CustomVoice LoRA + Speaker Embedding trainer for Qwen3-TTS-12Hz-1.7B-CustomVoice.
+
+Fits comfortably on a 6 GB GPU (e.g. GTX 1060, ~4.6-5.7 GB peak VRAM, ~24 min for 8 epochs) OR a free Kaggle T4
+using fp16 frozen base + fp32 LoRA + fp32 trainable speaker embedding + gradient checkpointing + 24-frame chunked
+sub-talker + exact non_streaming_mode=True CustomVoice prefill alignment (with instruct_ids!).
+
+Key improvements over Base-model ICL fine-tuning:
+- Preserves native `instruct` emotional control (laughs, chuckles, whispers, sighs, gasps, scoffs) by mixing ~20-25%
+  native CustomVoice emotion anchor clips alongside your 100% dry studio mic clips.
+- Uses a gentle learning rate (lr=2.5e-5, 8 epochs) so the talker never overfits into robotic flat cadence or loses
+  English homograph intelligence (e.g. "live" /laɪv/ vs /lɪv/).
+"""
+import argparse, json, math, random, time
 from pathlib import Path
 import torch
+import torch.nn as nn
 import torch.nn.functional as F
-from safetensors.torch import save_file
-from torch.utils.data import DataLoader
-from transformers import AutoConfig, get_scheduler
+from safetensors.torch import load_file, save_file
+from transformers import get_scheduler
 from peft import LoraConfig, inject_adapter_in_model, get_peft_model_state_dict
-from qwen_tts.inference.qwen3_tts_model import Qwen3TTSModel
-from qwen_tts.core.models.configuration_qwen3_tts import Qwen3TTSConfig
-sys.path.insert(0, str(Path(__file__).parent))
-from dataset import TTSDataset
+from qwen_tts import Qwen3TTSModel
 
 ap = argparse.ArgumentParser()
-ap.add_argument("--base", required=True)
-ap.add_argument("--train_jsonl", required=True)
-ap.add_argument("--out", default="runs/lora")
+ap.add_argument("--base", required=True, help="Path to Qwen3-TTS-12Hz-1.7B-CustomVoice")
+ap.add_argument("--train_jsonl", required=True, help="Encoded JSONL from training/make_anchors.py")
+ap.add_argument("--spk_init", required=True, help="Studio ECAPA centroid safetensors (norm15 key)")
+ap.add_argument("--speaker", default="myvoice", help="Target speaker name in train_jsonl")
+ap.add_argument("--out", default="runs/cv_lora_v1")
 ap.add_argument("--device", default="cuda:0")
-ap.add_argument("--dtype", default="float32")
 ap.add_argument("--rank", type=int, default=16)
 ap.add_argument("--alpha", type=int, default=32)
-ap.add_argument("--lr", type=float, default=1e-4)
-ap.add_argument("--batch", type=int, default=4)
-ap.add_argument("--accum", type=int, default=2)
-ap.add_argument("--epochs", type=int, default=15)
-ap.add_argument("--save_every", type=int, default=3)
-ap.add_argument("--max_steps", type=int, default=0, help="smoke test: stop after N micro-steps")
-ap.add_argument("--upload", default="", help="base URL to PUT saved files to")
+ap.add_argument("--lr", type=float, default=2.5e-5)
+ap.add_argument("--spk_lr", type=float, default=4e-4)
+ap.add_argument("--accum", type=int, default=8)
+ap.add_argument("--epochs", type=int, default=8)
+ap.add_argument("--anchor_repeat", type=int, default=2)
+ap.add_argument("--save_every", type=int, default=2)
+ap.add_argument("--seed", type=int, default=42)
 a = ap.parse_args()
-dev, dt = torch.device(a.device), getattr(torch, a.dtype)
-out = Path(a.out); out.mkdir(parents=True, exist_ok=True)
 
-def put(path, name):
-    if not a.upload: return
-    import urllib.request
-    for i in range(5):
-        try:
-            req = urllib.request.Request(f"{a.upload}/{name}", data=Path(path).read_bytes(), method="PUT")
-            urllib.request.urlopen(req, timeout=600).read(); return
-        except Exception as e:
-            print("upload retry", name, e, flush=True); time.sleep(10)
+random.seed(a.seed)
+torch.manual_seed(a.seed)
+dev = torch.device(a.device)
+out = Path(a.out)
+out.mkdir(parents=True, exist_ok=True)
 
-AutoConfig.register("qwen3_tts", Qwen3TTSConfig)
-tts = Qwen3TTSModel.from_pretrained(a.base, torch_dtype=dt, attn_implementation="sdpa")
-model = tts.model.to(dev)
-config = AutoConfig.from_pretrained(a.base)
-for p in model.parameters(): p.requires_grad_(False)
-lcfg = LoraConfig(r=a.rank, lora_alpha=a.alpha, lora_dropout=0.05,
-                  target_modules=r".*talker.*\.(q_proj|k_proj|v_proj|o_proj|gate_proj|up_proj|down_proj)")
+raw_rows = [json.loads(l) for l in open(a.train_jsonl, encoding="utf-8") if l.strip()]
+target_rows = [r for r in raw_rows if r["speaker"] == a.speaker]
+anchor_rows = [r for r in raw_rows if r["speaker"] != a.speaker]
+print(f"Dataset: {len(target_rows)} studio '{a.speaker}' clips + {len(anchor_rows)}x{a.anchor_repeat} emotion anchors", flush=True)
+
+# Load CustomVoice model (drop speech_tokenizer during training to save ~0.8 GB VRAM)
+tts = Qwen3TTSModel.from_pretrained(a.base, dtype=torch.float16, attn_implementation="sdpa")
+processor = tts.processor
+model = tts.model
+model.speech_tokenizer = None
+model.to(dev)
+cfg = model.config
+tcfg = cfg.talker_config
+
+for p in model.parameters():
+    p.requires_grad_(False)
+
+if hasattr(model.talker.model, "gradient_checkpointing_enable"):
+    model.talker.model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+if hasattr(model.talker.code_predictor.model, "gradient_checkpointing_enable"):
+    model.talker.code_predictor.model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+
+lcfg = LoraConfig(
+    r=a.rank, lora_alpha=a.alpha, lora_dropout=0.05,
+    target_modules=r".*talker.*\.(q_proj|k_proj|v_proj|o_proj|gate_proj|up_proj|down_proj)",
+)
 model = inject_adapter_in_model(lcfg, model)
+lora_params = []
 for n, p in model.named_parameters():
-    p.requires_grad_("lora_" in n)
-    if "lora_" in n: p.data = p.data.float()
-ntr = sum(p.numel() for p in model.parameters() if p.requires_grad)
-print(f"trainable {ntr/1e6:.1f}M of {sum(p.numel() for p in model.parameters())/1e6:.0f}M", flush=True)
+    if "lora_" in n:
+        p.requires_grad_(True)
+        p.data = p.data.float()
+        lora_params.append(p)
 
-rows = [json.loads(l) for l in open(a.train_jsonl)]
-base_dir = Path(a.train_jsonl).parent
-for r in rows:
-    r["audio"] = str(base_dir / r["audio"]); r["ref_audio"] = str(base_dir / r["ref_audio"])
-ds = TTSDataset(rows, tts.processor, config)
-dl = DataLoader(ds, batch_size=a.batch, shuffle=True, collate_fn=ds.collate_fn, num_workers=2)
-params = [p for p in model.parameters() if p.requires_grad]
-opt = torch.optim.AdamW(params, lr=a.lr, weight_decay=0.0)
-steps = a.epochs * math.ceil(len(dl) / a.accum)
-sched = get_scheduler("cosine", optimizer=opt, num_warmup_steps=max(1, int(0.05 * steps)), num_training_steps=steps)
-model.train()
+spk_sd = load_file(a.spk_init)
+spk_key = "norm15" if "norm15" in spk_sd else next(iter(spk_sd))
+spk_init = spk_sd[spk_key].float().squeeze().to(dev)
+target_spk = nn.Parameter(spk_init.clone().detach())  # [2048] fp32
 
-spk = None
-def save(tag):
-    sd = {k: v.detach().to("cpu", torch.float16).contiguous() for k, v in get_peft_model_state_dict(model).items()}
-    f = out / f"lora_{tag}.safetensors"; save_file(sd, str(f))
-    meta = {"rank": a.rank, "alpha": a.alpha, "base": "Qwen3-TTS-12Hz-1.7B-Base", "tag": tag}
-    (out / f"lora_{tag}.json").write_text(json.dumps(meta))
-    put(f, f.name); put(out / f"lora_{tag}.json", f"lora_{tag}.json")
-    print("saved", f.name, round(f.stat().st_size / 2**20, 1), "MB", flush=True)
+ntr = sum(p.numel() for p in lora_params) + target_spk.numel()
+print(f"Trainable: {ntr/1e6:.2f}M ({len(lora_params)} LoRA tensors + 2048-d speaker), alloc={torch.cuda.memory_allocated()/2**30:.2f}GB", flush=True)
 
-t0, micro = time.time(), 0
-for ep in range(a.epochs):
-    tot, n = 0.0, 0
-    for step, b in enumerate(dl):
-        b = {k: v.to(dev) for k, v in b.items()}
-        with torch.no_grad():
-            se = model.speaker_encoder(b["ref_mels"].to(dt)).detach()
-        if spk is None:
-            spk = se[:1].float().cpu(); save_file({"spk": spk}, str(out / "speaker.safetensors")); put(out / "speaker.safetensors", "speaker.safetensors")
-        ids = b["input_ids"]
-        te = model.talker.text_projection(model.talker.model.text_embedding(ids[:, :, 0])) * b["text_embedding_mask"]
-        ce = model.talker.model.codec_embedding(ids[:, :, 1]) * b["codec_embedding_mask"]
-        ce[:, 6, :] = se
-        x = te + ce
-        for i in range(1, 16):
-            x = x + model.talker.code_predictor.get_input_embeddings()[i - 1](b["codec_ids"][:, :, i]) * b["codec_mask"].unsqueeze(-1)
-        # NOTE: the official sft_12hz.py passes labels that are already shifted, and HF's ForCausalLMLoss
-        # shifts them again (predicting 2 steps ahead). Labels are left out here and CE is computed directly.
-        o = model.talker(inputs_embeds=x[:, :-1, :], attention_mask=b["attention_mask"][:, :-1], output_hidden_states=True)
-        lab0 = b["codec_0_labels"][:, 1:]
-        tl = F.cross_entropy(o.logits.float().reshape(-1, o.logits.shape[-1]), lab0.reshape(-1), ignore_index=-100)
-        hs = o.hidden_states[0][-1][b["codec_mask"][:, 1:]]
-        cids = b["codec_ids"][b["codec_mask"]]
-        sl, _ = model.talker.forward_sub_talker_finetune(cids, hs)
-        sub = F.cross_entropy(sl.float().reshape(-1, sl.shape[-1]), cids[:, 1:].reshape(-1))
-        o.loss = tl
-        loss = tl + sub
+def tok(s):
+    return processor(text=s, return_tensors="pt")["input_ids"]
+
+lang_id_en = tcfg.codec_language_id["english"]
+special_text = torch.tensor([[cfg.tts_bos_token_id, cfg.tts_eos_token_id, cfg.tts_pad_token_id]], device=dev, dtype=torch.long)
+codec_think_seq = torch.tensor([[tcfg.codec_think_id, tcfg.codec_think_bos_id, lang_id_en, tcfg.codec_think_eos_id]], device=dev, dtype=torch.long)
+codec_pad_t = torch.tensor([[tcfg.codec_pad_id]], device=dev, dtype=torch.long)
+codec_bos_t = torch.tensor([[tcfg.codec_bos_id]], device=dev, dtype=torch.long)
+
+
+def build_prefill(text, instruct, speaker_name):
+    """Exact bit-identical prefill matching modeling_qwen3_tts.py (non_streaming_mode=True)."""
+    parts = []
+    if instruct:
+        inst_ids = tok(f"<|im_start|>user\n{instruct}<|im_end|>\n").to(dev)
+        parts.append(model.talker.text_projection(model.talker.get_text_embeddings()(inst_ids)))
+
+    input_id = tok(f"<|im_start|>assistant\n{text}<|im_end|>\n<|im_start|>assistant\n").to(dev)
+    role_emb = model.talker.text_projection(model.talker.get_text_embeddings()(input_id[:, :3]))
+
+    tts_bos, tts_eos, tts_pad = model.talker.text_projection(
+        model.talker.get_text_embeddings()(special_text)
+    ).chunk(3, dim=1)
+
+    c0 = model.talker.get_input_embeddings()(codec_think_seq)
+    if speaker_name == a.speaker:
+        spk_e = target_spk.to(c0.dtype).view(1, 1, -1)
+    else:
+        sid = tcfg.spk_id[speaker_name.lower()]
+        spk_e = model.talker.get_input_embeddings()(torch.tensor([[sid]], device=dev, dtype=torch.long))
+    c_pad = model.talker.get_input_embeddings()(codec_pad_t)
+    c_bos = model.talker.get_input_embeddings()(codec_bos_t)
+
+    c_block = torch.cat([c0, spk_e, c_pad], dim=1)
+    t_block = torch.cat([tts_pad.expand(-1, 5, -1), tts_bos], dim=1)
+    tag_emb = t_block + c_block
+
+    text_body = input_id[:, 3:-5]
+    txt_proj = torch.cat([
+        model.talker.text_projection(model.talker.get_text_embeddings()(text_body)),
+        tts_eos,
+    ], dim=1)
+    txt_emb = txt_proj + c_pad.expand(-1, txt_proj.shape[1], -1)
+    bos_emb = tts_pad + c_bos
+
+    prefill = torch.cat(parts + [role_emb, tag_emb, txt_emb, bos_emb], dim=1)
+    return prefill, tts_pad
+
+
+epoch_items_count = len(target_rows) + len(anchor_rows) * a.anchor_repeat
+opt_steps_per_epoch = math.ceil(epoch_items_count / a.accum)
+total_steps = opt_steps_per_epoch * a.epochs
+opt = torch.optim.AdamW([
+    {"params": lora_params, "lr": a.lr, "weight_decay": 0.01},
+    {"params": [target_spk], "lr": a.spk_lr, "weight_decay": 0.0},
+])
+sched = get_scheduler("cosine", opt, num_warmup_steps=max(5, int(total_steps * 0.10)), num_training_steps=total_steps)
+
+
+def save_ckpt(tag):
+    sd = {k: v.detach().half().cpu() for k, v in get_peft_model_state_dict(model).items()}
+    clean_sd = {(k[len("base_model.model."):] if k.startswith("base_model.model.") else k): v for k, v in sd.items()}
+    f_lora = out / f"lora_{tag}.safetensors"
+    f_spk = out / f"spk_{tag}.safetensors"
+    save_file(clean_sd, str(f_lora))
+    save_file({"spk": target_spk.detach().float().cpu().unsqueeze(0)}, str(f_spk))
+    meta = {
+        "rank": a.rank, "alpha": a.alpha, "base": "Qwen3-TTS-12Hz-1.7B-CustomVoice",
+        "speaker": a.speaker, "tag": tag, "spk_norm": round(target_spk.detach().float().norm().item(), 4),
+    }
+    (out / f"lora_{tag}.json").write_text(json.dumps(meta, indent=2))
+    print(f"  [saved] {f_lora.name} ({f_lora.stat().st_size/2**20:.1f} MB) + {f_spk.name} (spk_norm={meta['spk_norm']})", flush=True)
+
+
+t0 = time.time()
+opt.zero_grad(set_to_none=True)
+global_micro = 0
+for ep in range(1, a.epochs + 1):
+    items = list(target_rows) + list(anchor_rows) * a.anchor_repeat
+    random.shuffle(items)
+    f_tl_sum = f_sub_sum = f_n = 0.0
+    a_tl_sum = a_sub_sum = a_n = 0.0
+
+    for step, r in enumerate(items):
+        codes_np = r["audio_codes"]
+        T = len(codes_np)
+        if T < 6 or T > 180:
+            continue
+        cids = torch.tensor(codes_np, device=dev, dtype=torch.long)
+        inst = "" if (r["speaker"] == a.speaker and random.random() < 0.10) else r.get("instruct", "")
+
+        with torch.amp.autocast("cuda", dtype=torch.float16):
+            prefill, tts_pad = build_prefill(r["text"], inst, r["speaker"])
+            P = prefill.shape[1]
+            aud_emb = tts_pad.expand(-1, T, -1) + model.talker.get_input_embeddings()(cids[:, 0]).unsqueeze(0)
+            cp_embs = model.talker.code_predictor.get_input_embeddings()
+            for q in range(1, 16):
+                aud_emb = aud_emb + cp_embs[q - 1](cids[:, q]).unsqueeze(0)
+
+            x_in = torch.cat([prefill, aud_emb], dim=1)
+            attn = torch.ones((1, P + T), device=dev, dtype=torch.long)
+            o = model.talker(inputs_embeds=x_in, attention_mask=attn, output_hidden_states=True)
+
+            logits_aud = o.logits[0, P - 1 : P + T, :].float()
+            lab0 = torch.cat([cids[:, 0], torch.tensor([tcfg.codec_eos_token_id], device=dev, dtype=torch.long)], dim=0)
+            tl = F.cross_entropy(logits_aud, lab0)
+
+            # Chunked sub-talker (24 frames at a time = mathematically identical, fits 6 GB VRAM)
+            hs = o.hidden_states[0][-1][0, P - 1 : P + T - 1, :]
+            sub_losses = []
+            for s0 in range(0, T, 24):
+                s1 = min(T, s0 + 24)
+                sl_c, _ = model.talker.forward_sub_talker_finetune(cids[s0:s1], hs[s0:s1])
+                sub_losses.append(F.cross_entropy(sl_c.float().reshape(-1, sl_c.shape[-1]), cids[s0:s1, 1:].reshape(-1), reduction="sum"))
+            sub = sum(sub_losses) / (T * 15)
+            loss = tl + 0.5 * sub
+
         (loss / a.accum).backward()
-        if (step + 1) % a.accum == 0 or step + 1 == len(dl):
-            torch.nn.utils.clip_grad_norm_(params, 1.0); opt.step(); sched.step(); opt.zero_grad(set_to_none=True)
-        tot += loss.item(); n += 1; micro += 1
-        if micro % 10 == 0 or micro <= 3:
-            mem = torch.cuda.max_memory_allocated() / 2**30 if dev.type == "cuda" else 0
-            print(f"ep {ep} step {step} loss {loss.item():.4f} (talker {o.loss.item():.3f} sub {sub.item():.3f}) "
-                  f"lr {sched.get_last_lr()[0]:.2e} {time.time()-t0:.0f}s peak {mem:.1f}GB", flush=True)
-        if a.max_steps and micro >= a.max_steps:
-            save("smoke"); print("SMOKE OK", flush=True); sys.exit(0)
-    print(f"== epoch {ep} mean loss {tot/max(n,1):.4f} {time.time()-t0:.0f}s", flush=True)
-    if (ep + 1) % a.save_every == 0 or ep + 1 == a.epochs:
-        save(f"ep{ep+1}")
-print("TRAIN DONE", flush=True)
+        global_micro += 1
+
+        if (step + 1) % a.accum == 0 or (step + 1) == len(items):
+            torch.nn.utils.clip_grad_norm_(lora_params + [target_spk], 1.0)
+            opt.step()
+            sched.step()
+            opt.zero_grad(set_to_none=True)
+
+        if r["speaker"] == a.speaker:
+            f_tl_sum += tl.item(); f_sub_sum += sub.item(); f_n += 1
+        else:
+            a_tl_sum += tl.item(); a_sub_sum += sub.item(); a_n += 1
+
+        if global_micro % 50 == 0 or global_micro <= 3:
+            mem = torch.cuda.max_memory_allocated() / 2**30
+            print(f"  ep {ep} step {step+1}/{len(items)} [{r['speaker']:7s}] tl={tl.item():.3f} sub={sub.item():.3f} "
+                  f"lr={sched.get_last_lr()[0]:.2e} spk_norm={target_spk.detach().float().norm().item():.2f} "
+                  f"{time.time()-t0:.0f}s peak={mem:.2f}GB", flush=True)
+
+    print(f"== EPOCH {ep}/{a.epochs} | {a.speaker}(tl={f_tl_sum/max(f_n,1):.3f}, sub={f_sub_sum/max(f_n,1):.3f}) "
+          f"| anchor(tl={a_tl_sum/max(a_n,1):.3f}, sub={a_sub_sum/max(a_n,1):.3f}) | {time.time()-t0:.0f}s", flush=True)
+    if ep % a.save_every == 0 or ep == a.epochs:
+        save_ckpt(f"ep{ep}")
+
+print("CUSTOMVOICE LORA TRAINING DONE!", flush=True)

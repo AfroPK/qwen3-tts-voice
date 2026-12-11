@@ -1,122 +1,152 @@
 # Pitfalls
 
-Every one of these happened during this project. Each entry says what you see, why it happens and what to do.
+Every one of these actually happened in production. Each entry explains what you see, why it happens, and the
+exact fix built into this repo.
 
-## Training
+---
 
-**First talker loss around 10 instead of around 1.2**
-- Cause: the official fine-tune script shifts the labels, and the model shifts them again inside its loss.
-  The model learns to predict two steps ahead and the output is babble.
+## Data & Training
+
+**Faint haze, metallic shimmer, or synth trace baked into the voice**
+- Cause: training clips came from YouTube videos separated with `demucs`/`htdemucs`. Even barely audible
+  background music residue or vocal-separator phasing gets memorized by the LoRA.
+- Fix: train **only** on 100% dry studio mic recordings (e.g. an isolated OBS mic track, zero background
+  music, zero separator processing).
+
+**Fine-tuned voice sounds flat, refuses to laugh/whisper, or mispronounces homographs (`"live"` → `/lɪv/`)**
+- Cause: fine-tuning `Base` (or fine-tuning `CustomVoice` on neutral speech alone for too many epochs) causes
+  catastrophic forgetting of Qwen's native emotional range and contextual English pronunciation.
+- Fix: fine-tune `Qwen3-TTS-12Hz-1.7B-CustomVoice` gently (`lr=2.5e-5`, `8 epochs`) with ~24% native
+  `CustomVoice` emotional anchor clips (`training/make_anchors.py`, `--anchor_repeat 2`) and a norm-15 ECAPA
+  warm-start for speaker row `3000`.
+
+**CUDA out of memory when training `CustomVoice` LoRA on a 6 GB GPU**
+- Cause: computing the 15-codebook sub-talker loss across an entire utterance in one tensor allocates gigabytes
+  of activation memory in fp32.
+- Fix: `training/train_lora.py` chunks the sub-talker forward/loss into **24-frame blocks** with gradient
+  checkpointing enabled, fitting full fp32 LoRA + speaker-row training into **~5.7 GB peak VRAM**.
+
+**First talker loss around 10 instead of ~1.2–2.5**
+- Cause: the official Qwen fine-tune script shifts the labels, and the model shifts them again internally,
+  training it to predict two steps ahead (output is babble).
 - Fix: use `training/train_lora.py`, which passes unshifted labels.
 
-**CUDA out of memory on a T4**
-- Cause: batch 4 in fp32.
-- Fix: batch 1 with grad-accum 8 (same effective batch). The T4 has no bf16, so fp16 training is unstable for
-  this model; stay in fp32.
+**Merged model sounds like a native speaker or ignores your voice**
+- Cause: PEFT LoRA key names differ from model keys so pairs were silently skipped, OR speaker row `3000`
+  (`spk_epN.safetensors`) was not injected / registered in `config.json`.
+- Fix: `training/merge_lora.py` asserts all `231` LoRA pairs match and injects `spk_epN.safetensors` at row
+  `3000` while preserving all native speakers.
 
-**Merged model sounds like the base voice**
-- Cause: some LoRA pairs were not merged, because PEFT key names differ from the model's.
-- Fix: `merge_lora.py` prints `merged N LoRA pairs` and stops if any adapter key has no target. Expect 231
-  for r16 on attention + MLP.
-
-**Merged model can't make audio**
-- Cause: `speech_tokenizer/` (the codec) was not copied into the merged folder.
-- Fix: `merge_lora.py` copies it. Check that `speech_tokenizer/model.safetensors` exists.
+**Merged model fails to decode audio**
+- Cause: `speech_tokenizer/` (the 12 Hz codec) was not copied into the merged folder.
+- Fix: `training/merge_lora.py` copies `speech_tokenizer/` automatically. Verify `speech_tokenizer/model.safetensors`
+  exists.
 
 **Later epochs stop speaking after ~12 s**
-- Cause: every training clip was under 14 s.
-- Fix: read in chunks of at most 30 words (`qwen_vo.py`). If it is still bad, pick an earlier epoch.
+- Cause: every training clip was under 14 s, so high epochs overfit to clip length.
+- Fix: stick to ~6–8 epochs with `lr=2.5e-5`, and read in sentence-aligned chunks (`qwen_vo.py`, `MAX_WORDS=52`).
 
-## Kaggle
+---
 
-**Notebook can't download the bundle (404)**
-- Cause: a named Cloudflare tunnel's config on the same machine handled the quick tunnel's requests.
-- Fix: `tunnel.sh` runs `cloudflared` with an empty `--config`.
+## Inference, Emotes & Continuity
 
-**GPU hours run out**
-- Cause: the session keeps running after training ends.
-- Fix: stop the session as soon as the adapters are saved. Kaggle's weekly GPU quota is limited.
+**Adjacent sentences sound like "two different recordings" (mic/room shift between chunks)**
+- Cause: in pure `CustomVoice` mode, every chunk samples an independent latent mic distance and room warmth.
+  Similarly, a 30–60 s Short can subtly shift timbre halfway through (`0:17` drift).
+- Fix: **Acoustic-Anchored `v4` Continuation** (`QWEN_ANCHOR=1`). Untagged narration chunks condition on ONE
+  golden 10–15 s studio anchor (`ref_code` + speaker row `3000` + `instruct_ids`, decoded jointly by
+  `speech_tokenizer` and sliced cleanly) at calm studio sampling (`0.80 / 0.92 / 0.75`). Ranking/Hype Shorts
+  dynamically anchor to their first clean untagged line (`_run_anchor.pt`).
 
-**Secrets**
-- The relay URL contains a random token. Make a new one each run and don't post the notebook with it.
-  `.gitignore` blocks `*.ipynb` and `.relay_token`.
+**`[sigh]` speaks the literal word *"sigh"* aloud instead of exhaling**
+- Cause: passing literal `"Sigh..."` as text makes Qwen pronounce `"sigh"` as an English word.
+- Fix: `qwen_vo.py` maps `[sigh]` to `"Hhh..."` + an audible exhale `instruct` (and drops the studio anchor
+  for that chunk so the exhale is unconstrained). Same for `[laugh]` (`"Hahaha—"`), `[chuckle]` (`", haha, "`),
+  `[gasp]` (`"Whoa—"`), and `[scoff]` (`"Hah, "`).
 
-## Inference
+**Whispers sound artificially loud or flat**
+- Cause: uniform per-chunk RMS normalization (`-20 dBFS`) boosts a quiet breathy whisper up to normal speaking
+  loudness, ruining the intimate effect.
+- Fix: `qwen_vo.py` detects `[whisper]` chunks and targets `-23.5 dBFS` active RMS instead of `-20 dBFS`.
 
-**Chunks sound like different rooms**
-- Cause: each chunk generated in custom-voice mode picks its own recording conditions from the training data.
-- Fix: voice-clone mode with one pinned clip (`ref/pin.wav` + exact `ref/pin.txt`).
+**Whispers, breaths, and laugh tails sound hollow or underwater**
+- Cause: aggressive spectral denoising (`afftdn`) in the mastering chain mistakes soft unvoiced air (breaths,
+  whispers, `/h/`, `/s/`) for background noise and strips it out.
+- Fix: `master_voice()` in `v4` removes `afftdn` completely — using only a clean `70 Hz` HPF, gentle SM7B EQ
+  (`+1.0 dB @ 160 Hz`, `+0.8 dB @ 3.2 kHz`, `-0.8 dB @ 7 kHz`), soft `1.6:1` glue compression, linear `-16 LUFS`
+  gain, and `-1.5 dBFS` true-peak limiter.
 
-**`tts_model_type` error or a refusal in voice-clone mode**
-- Cause: the merged folder has the custom_voice config.
-- Fix: make the Base-config folder (tutorial step 7b) and point `QWEN_MODEL` at it.
+**Anchored chunks stutter or alter the first word**
+- Cause: `QWEN_ANCHOR_TXT` does not match what `QWEN_ANCHOR_WAV` actually says word-for-word.
+- Fix: listen to `ref/studio_anchor.wav` and verify `ref/studio_anchor.txt` verbatim.
 
-**Pinned read changes words near the start of every chunk**
-- Cause: `pin.txt` doesn't match what `pin.wav` actually says.
-- Fix: correct `pin.txt` by hand, word for word.
-
-**Short lines always fail the length check**
-- Cause: the word-count estimate is too short for short lines.
-- Fix: the estimate is now max(words at 165 wpm, letters at 14/s) plus 1.2 s of slack, and the closest take is
-  kept if no take passes.
-
-**The same word fails every re-read**
-- Cause: a pronunciation problem, not bad luck.
-- Fix: respell the word in the spoken text only, and pass `"must": {"spoken": ["accepted_form"]}` in `in.json` if
-  you want Whisper to verify the respelled word strictly. Some words ("tortoise" in pinned mode) don't respond to
-  respelling; best-of-3 re-reads cover them.
+**Full episode has an awkward robotic pause mid-sentence (e.g. at `0:46`)**
+- Cause: upstream multi-chapter script slicing split chapters by approximate word count instead of sentence
+  endings, inserting a `1.0 s` inter-chapter pause right in the middle of a sentence.
+- Fix: snap every chapter boundary strictly to a sentence end (`.`, `!`, `?`, `."`), verify 100% word
+  conservation across chapters, and tighten inter-chapter pauses to `0.55–0.65 s`.
 
 **Chunks end mid-word even when length check passes**
-- Cause: Qwen occasionally stops while the last word is still ringing (e.g. a 12-word line ending at 4.1 s still fits
-  the length window).
-- Fix: `clipped()` checks whether the final 20 ms is still above `-45 dBFS` and triggers a re-read; `release()` fades
-  any remaining tail (`50 ms` cosine fade + `0.16 s` silence) so no chunk stops dead.
+- Cause: Qwen occasionally stops while the final syllable is still ringing.
+- Fix: `clipped()` rejects takes whose final `20 ms` stays above `-45 dBFS`; `release()` applies a gentle tail
+  fade; `declick_tail()` requires `>= 80 ms` of dead silence (`<= -55 dBFS`) before a `<= 20 ms` pop so stop
+  consonants (like `"Calabar"` → `"-bar"`) are never chopped.
 
-**Occasional line sounds like a deeper / slightly different voice**
-- Cause: high sampling randomness (`temperature >= 0.82`) can drift speaker timbre on unlucky seeds.
-- Fix: speaker-locked sampling defaults (`QWEN_TEMP=0.72`, `QWEN_TOP_P=0.88`, `QWEN_SUB_TEMP=0.70`, `QWEN_REP_PEN=1.05`).
+**Trailing mouth-click / codec pop gets loud after normalization**
+- Cause: ffmpeg's 1-pass `loudnorm` uses dynamic AGC that pumps quiet trailing breaths/pops, and
+  `silenceremove` stacks with downstream gates to clip soft endings.
+- Fix: `master_voice()` uses two-step **linear** `ebur128` gain to `-16 LUFS` + `alimiter=0.84` and never runs
+  `silenceremove`.
 
-**Trailing mouth-click / codec pop gets loud after loudness normalization**
-- Cause: ffmpeg's 1-pass `loudnorm` uses dynamic AGC that pumps up quiet trailing breaths or codec pops at the end of
-  a clip, and `silenceremove` inside mastering stacks with downstream silence gates to clip soft word tails.
-- Fix: `master_voice()` measures integrated loudness with `ebur128`, applies a fixed LINEAR `volume` gain to `-16 LUFS`
-  plus `alimiter=limit=0.84:level=disabled`, and never runs `silenceremove`.
+---
 
-**De-clicker chops off final syllables (e.g. "Calabar" → "Ca-") or final `-s`/`-z` consonants**
-- Cause: a loose silence threshold (10–30 ms gap) mistakes normal stop-consonant closures before `/b, p, t, d, k, g/`
-  and soft declarative endings for trailing clicks.
-- Fix: `declick_tail()` requires at least `80 ms` of dead silence (`<= -55 dBFS`) before a `<= 20 ms` burst below
-  `-30 dBFS`, and `release()` runs once at chunk save time (not twice during stitch).
+## Whisper QC & Text Normalization
+
+**Accented names (`djé`, `Fodéba`), decades (`1950s`), numbers, or units fail `word_check()` on clean audio**
+- Cause: Whisper transcribes `"nineteen fifties"` as `"1950s"`, `"three hundred thousand kilometres"` as
+  `"300,000 km"`, or drops diacritics on African/European names.
+- Fix: `v4` `word_check()` applies `NFKD` accent stripping, expands decades (`1920s`–`2090s`), numbers up to
+  trillions, decimals, and common units (`km`, `km²`, `km/s`, `°C`, `GB`, `%`), and ignores benign emote filler
+  tokens (`ha`, `haha`, `hhh`, `whoa`, `hah`).
 
 **A cut-off or dropped proper noun silently passes `word_check()`**
-- Cause: skipping all capitalized words (`name_set`) waves through dropped names or truncated final words (e.g.
-  `"Calabar"` cut to `"Ca-"` and transcribed by Whisper as `"Canada"`).
-- Fix: `word_check()` never skips deletions (`op == "delete"`), and replaced proper nouns still require `>= 0.55`
+- Cause: blindly skipping all capitalized words lets truncated final names slip through.
+- Fix: `word_check()` never skips deletions (`op == "delete"`), and replaced proper nouns require `>= 0.50`
   similarity (`>= 0.65` on the final word of a chunk).
 
-**Units and large numbers ("300,000 km", "km²", "4.2bn") fail `word_check()` on clean audio**
-- Cause: Whisper transcribes spoken `"three hundred thousand kilometres"` as `"300,000 km"` or `"4.2 billion"` as `"4.2bn"`.
-- Fix: `words()` expands thousands/millions/billions/trillions, decimals (`0.69` → `zero point six nine`), and common
-  unit abbreviations (`km`, `km²`, `mi²`, `km/s`, `km/h`, `mph`, `kg`, `GB`, `TB`, `°C`, `°F`, `%`) before diffing.
+**`[laugh]` or `[whisper]` shows up in subtitles or fails downstream QC**
+- Cause: downstream subtitle generators or QC scripts didn't strip inline emote tags from the script text.
+- Fix: strip `\[[a-zA-Z]+(?:[- ][a-zA-Z]+)?\]` (or import `qwen_vo.strip_tags`) before captioning and Whisper QC.
 
-## Shared GPU and server
+**The same unusual word fails every re-read**
+- Cause: pronunciation ambiguity, not bad luck.
+- Fix: respell the word phonetically in the TTS text only (keeping real spelling in captions/titles) and pass
+  `"must": {"spoken": ["accepted_form"]}` in `in.json`.
 
-**The whole server is OOM-killed**
-- Cause: the model was moved to CPU RAM while Whisper loaded, on a 16 GB box.
-- Fix: never park the model in RAM. Keep it on the GPU and run Whisper beside it.
+---
 
-**The reader waits for VRAM forever**
-- Cause: it waited for 4.6 GB free while its own model still held ~3.7 GB.
-- Fix: wait for VRAM only before the first load. Load once and keep the model.
+## Shared 6 GB GPU & Server Operations
 
-**Whisper returns 500 errors**
-- Cause: another GPU job was using the card at the same time.
-- Fix: one GPU job at a time (`QWEN_VOICE_LOCK`), and wait for VRAM (`wait_vram`) before loading.
+**CUDA OOM mid-generation even though Whisper was stopped before Qwen started**
+- Cause: Whisper was configured with **systemd socket activation** (`whisper-server.socket`). Another
+  background job on the server made an HTTP request to Whisper mid-round, systemd silently respawned
+  `whisper-server.service` onto the GPU, and Qwen ran out of VRAM.
+- Fix: set `WHISPER_SOCKET` (and `WHISPER_PROXY_SERVICE` if used) in `config.env`. `qwen_vo.py` stops the
+  socket + proxy + service before Qwen rounds and always restarts `WHISPER_SOCKET` in `finally:`.
 
-**Whisper left stopped after a crash**
-- Cause: the reader stops Whisper while generating.
-- Fix: `qwen_engine.read` starts it again on timeout or failure. Check with `systemctl status`.
+**Downstream pipeline QC fails with `Expecting value: line 1 column 1` / Connection Refused**
+- Cause: another channel paused `WHISPER_SOCKET` while running a Qwen generation round right when this
+  pipeline's QC called Whisper.
+- Fix: wrap downstream Whisper QC HTTP calls in a simple retry loop (e.g. 8 attempts × 20 s sleep) so QC waits
+  patiently for the active Qwen round to finish and restart Whisper.
 
-**Your ssh session dies when you stop a job**
-- Cause: `pkill -f` or `pgrep -f` over ssh matches the ssh command line itself.
-- Fix: find PIDs in a script file on the server and kill by PID.
+**The whole 16 GB server gets OOM-killed between rounds**
+- Cause: parking a 4 GB PyTorch model in CPU RAM while Whisper loads exhausts system RAM, or leaving CUDA
+  allocations cached across rounds inside one long-lived Python process.
+- Fix: `qwen_vo.py` runs each Qwen generation round inside a **spawned child process** (`multiprocessing`
+  `"spawn"`), explicitly frees tensors + calls `torch.cuda.empty_cache()`, and exits — giving 100% of GPU
+  and host RAM back before Whisper checks the round. Failed workers retry up to 3× after `wait_vram()`.
+
+**Your SSH session dies when stopping a runaway job**
+- Cause: `pkill -f` or `pgrep -f` over SSH matches the SSH command line itself.
+- Fix: inspect/kill by PID using a script or `systemctl`, never `pkill -f` inline over SSH.
